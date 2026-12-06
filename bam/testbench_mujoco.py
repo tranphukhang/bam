@@ -1,3 +1,4 @@
+
 # Copyright 2025 Marc Duclusaud & Grégoire Passault
 
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -56,19 +57,40 @@ class Pendulum:
             equal to :meth:`bam.testbench.Pendulum.compute_mass`.
         """
         total_mass = self.mass + self.arm_mass
+
+        # ------------------------------------------------------------
+        # FIX 1: Handle unloaded actuator experiments.
+        #
+        # When mass = arm_mass = 0, the center-of-mass calculation
+        # would cause a division by zero.
+        #
+        # MuJoCo requires a positive body mass and inertia.
+        # Use negligible values at the joint center.
+        # The actual actuator inertia is added via dof_armature
+        # by MujocoController.
+        # ------------------------------------------------------------
+        if total_mass == 0.0:
+            return 1e-6, 0.0, 1e-9
+
         # Center of mass along the (downward) arm: rod contributes at l/2, the
         # tip mass at l.
         com_z = (
-            -(self.mass * self.length + self.arm_mass * self.length / 2.0) / total_mass
+            -(self.mass * self.length + self.arm_mass * self.length / 2.0)
+            / total_mass
         )
+
         # Inertia about the pivot, shifted to the COM with the parallel axis theorem.
         inertia_pivot = (
-            self.mass * self.length**2 + (self.arm_mass / 3.0) * self.length**2
+            self.mass * self.length**2
+            + (self.arm_mass / 3.0) * self.length**2
         )
+
         inertia_com = inertia_pivot - total_mass * com_z**2
+
         # A point mass has zero inertia about its own COM, which MuJoCo would
         # reject; floor it. Only rotation about x (the hinge axis) matters.
         inertia_x = max(inertia_com, 1e-9)
+
         return total_mass, com_z, inertia_x
 
     def build_spec(
@@ -89,13 +111,16 @@ class Pendulum:
         """
         spec = mujoco.MjSpec()
         spec.option.gravity = [0.0, 0.0, -self.G]
+
         # One noslip solver iteration to reduce friction slip on the CPU pipeline.
         spec.option.noslip_iterations = 1
+
         # We set the inertial properties explicitly to match the analytic
         # testbench, so geoms are only visual.
         spec.compiler.inertiafromgeom = (
             mujoco.mjtInertiaFromGeom.mjINERTIAFROMGEOM_FALSE
         )
+
         # Interpret angles (the joint ``ref`` below) in radians rather than the
         # MjSpec default of degrees, so q_offset is applied at the correct scale.
         spec.compiler.degree = False
@@ -113,6 +138,7 @@ class Pendulum:
             rgb1=[0.3, 0.5, 0.7],
             rgb2=[0.0, 0.0, 0.0],
         )
+
         spec.add_texture(
             name="grid",
             type=mujoco.mjtTexture.mjTEXTURE_2D,
@@ -122,8 +148,9 @@ class Pendulum:
             rgb1=[0.2, 0.2, 0.2],
             rgb2=[0.3, 0.3, 0.3],
             mark=mujoco.mjtMark.mjMARK_EDGE,
-            markrgb=[0.8, 0.8, 0.8],
+            markrgb=[0.4, 0.4, 0.4],
         )
+
         floor_material = spec.add_material(
             name="grid", texrepeat=[5, 5], reflectance=0.2
         )
@@ -131,7 +158,9 @@ class Pendulum:
 
         # A bit of light for some shadows.
         spec.worldbody.add_light(
-            pos=[0.4, 0.4, 1.2], dir=[-0.4, -0.4, -1.2], castshadow=True
+            pos=[0.4, 0.4, 1.2],
+            dir=[-0.4, -0.4, -1.2],
+            castshadow=True,
         )
 
         # Floor, placed just below the pendulum's lowest reach.
@@ -145,12 +174,17 @@ class Pendulum:
             conaffinity=0,
         )
 
-        body = spec.worldbody.add_body(name=name, pos=[0.0, 0.0, 0.0])
+        body = spec.worldbody.add_body(
+            name=name,
+            pos=[0.0, 0.0, 0.0],
+        )
+
         joint = body.add_joint(
             name=name,
             type=mujoco.mjtJoint.mjJNT_HINGE,
             axis=[1.0, 0.0, 0.0],
         )
+
         # Encode the testbench q_offset: MuJoCo applies a rotation of (qpos - ref)
         # to the body, so ref = -q_offset makes the physical angle qpos + q_offset,
         # matching the reference simulator's gravity evaluation, while qpos itself
@@ -158,23 +192,35 @@ class Pendulum:
         joint.ref = -q_offset
 
         total_mass, com_z, inertia_x = self.inertial_params()
+
         body.mass = total_mass
         body.ipos = [0.0, 0.0, com_z]
         body.inertia = [inertia_x, inertia_x, inertia_x]
 
+        # ------------------------------------------------------------
+        # FIX 2: Skip the visual arm when length = 0.
+        #
+        # Otherwise, both endpoints of the capsule would coincide,
+        # which may cause a MuJoCo compilation error.
+        # This geom is purely visual and has no effect on dynamics.
+        # ------------------------------------------------------------
+
         # Visual arm: a brown stick (no mass/collision, inertia set explicitly).
-        body.add_geom(
-            name="arm",
-            type=mujoco.mjtGeom.mjGEOM_CAPSULE,
-            fromto=[0.0, 0.0, 0.0, 0.0, 0.0, -length],
-            size=[max(length * 0.025, 1e-3), 0.0, 0.0],
-            mass=0.0,
-            contype=0,
-            conaffinity=0,
-            rgba=[0.55, 0.35, 0.18, 1.0],
-        )
+        if length > 0.0:
+            body.add_geom(
+                name="arm",
+                type=mujoco.mjtGeom.mjGEOM_CAPSULE,
+                fromto=[0.0, 0.0, 0.0, 0.0, 0.0, -length],
+                size=[max(length * 0.025, 1e-3), 0.0, 0.0],
+                mass=0.0,
+                contype=0,
+                conaffinity=0,
+                rgba=[0.55, 0.35, 0.18, 1.0],
+            )
+
         # Fake tip mass: a dark cylinder centered at the end of the arm.
         bob_half = max(length * 0.06, 1e-3)
+
         body.add_geom(
             name="bob",
             type=mujoco.mjtGeom.mjGEOM_CYLINDER,
@@ -209,28 +255,64 @@ if __name__ == "__main__":
     arg_parser = argparse.ArgumentParser(
         description="Open a MuJoCo viewer on a pendulum testbench (zero torque control)"
     )
-    arg_parser.add_argument("--mass", type=float, default=0.5, help="Tip mass [kg]")
-    arg_parser.add_argument("--arm_mass", type=float, default=0.1, help="Arm mass [kg]")
-    arg_parser.add_argument("--length", type=float, default=0.2, help="Arm length [m]")
+
     arg_parser.add_argument(
-        "--q0", type=float, default=1.0, help="Initial joint angle [rad]"
+        "--mass",
+        type=float,
+        default=0.5,
+        help="Tip mass [kg]",
     )
+
+    arg_parser.add_argument(
+        "--arm_mass",
+        type=float,
+        default=0.1,
+        help="Arm mass [kg]",
+    )
+
+    arg_parser.add_argument(
+        "--length",
+        type=float,
+        default=0.2,
+        help="Arm length [m]",
+    )
+
+    arg_parser.add_argument(
+        "--q0",
+        type=float,
+        default=1.0,
+        help="Initial joint angle [rad]",
+    )
+
     args = arg_parser.parse_args()
 
     pendulum = Pendulum(
-        {"mass": args.mass, "arm_mass": args.arm_mass, "length": args.length}
+        {
+            "mass": args.mass,
+            "arm_mass": args.arm_mass,
+            "length": args.length,
+        }
     )
+
     model = pendulum.build_spec().compile()
     data = mujoco.MjData(model)
+
     data.qpos[0] = args.q0
 
     with mujoco.viewer.launch_passive(model, data) as viewer:
+
         while viewer.is_running():
+
             step_start = time.time()
+
             # Zero torque control: let gravity and friction act freely.
             data.ctrl[:] = 0.0
+
             mujoco.mj_step(model, data)
+
             viewer.sync()
+
             remaining = model.opt.timestep - (time.time() - step_start)
+
             if remaining > 0:
                 time.sleep(remaining)
